@@ -24,7 +24,7 @@ async function endpoint() {
       for (;;) {
         const row = await channel.recv(); if (row === null) break
         requests++
-        await channel.send({ id: row.id, ok: true, sessionId: row.sessionId, created: true, events: [] })
+        await channel.send({ id: row.id, ok: true, hostname: String(socket.localPort), sessionId: row.sessionId, created: true, events: [] })
       }
     })().catch(() => socket.destroy())
   })
@@ -73,6 +73,14 @@ try {
   await assert.rejects(call('remote_agent_events', { session_id: 'owned' }), /Unknown|revoked/)
   assert.equal(requests, 2, 'removal cannot resurrect an old transport held by a session')
   change(profile)
+  updateVolatile(cfg.peers as never, createVolatile({ studio: profile, phone: { ...profile, port: second.port, llmBridge: false } }) as never)
+  for (const fn of events.get('loader/volatile-update') ?? []) fn()
+  await assert.rejects(call('remote_ping', { peer: 'missing' }), /Unknown peer/)
+  assert.equal(requests, 2, 'an unknown name cannot fall through to the default')
+  const phone = await call('remote_ping', { peer: 'phone' }) as { hostname: string }
+  assert.equal(phone.hostname, String(second.port))
+  const primary = await call('remote_ping', {}) as { hostname: string }
+  assert.equal(primary.hostname, String(first.port), 'a targeted ping leaves the default unchanged')
   for (const stop of disposers) await stop()
   const beforeDisposed = requests
   await assert.rejects(call('remote_ping', {}), /disposed/)

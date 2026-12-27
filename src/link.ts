@@ -25,6 +25,7 @@
 import type { Socket } from 'node:net'
 import type { Session } from './protocol.ts'
 import { HandshakeError, HANDSHAKE_TIMEOUT_MS, clientHandshake, rawPublic } from './protocol.ts'
+import { LLM_CHUNK_KIND } from './llm-wire.ts'
 import { createHash } from 'node:crypto'
 import { resolvePeerPublicKey, resolvePrivateKey, text } from './keys.ts'
 
@@ -80,6 +81,7 @@ const REPLAY_SAFE_OPS = new Set([
   'ping', 'sysinfo', 'fs.read', 'fs.list', 'fs.stat', 'fs.hash', 'fs.get',
   'journal.read', 'caps.list', 'references.list', 'agent.events', 'agent.sessions',
   'agent.presets', 'usage.read',
+  'llm.providers', 'llm.models', 'llm.resolve',
 ])
 const MAX_PENDING_REQUESTS = 256
 const MAX_TIMER_MS = 2_147_483_647
@@ -315,6 +317,11 @@ export class LinkClient {
     }
   }
 
+  /** Resolve after target authentication, without spending an application round trip. */
+  async ready(): Promise<void> {
+    await this.ensure()
+  }
+
   private async ensure(): Promise<Session> {
     if (this.disposed) throw new HandshakeError(`${this.label}: link disposed`)
     if (this.session !== undefined) { this.validateSession(this.session); return this.session }
@@ -369,7 +376,7 @@ export class LinkClient {
     // A frame carrying a `kind` was initiated by the PEER rather than answering a
     // request of ours, so it has no request id to route by.
     if (!Object.hasOwn(reply, 'id') && Object.hasOwn(reply, 'kind')) {
-      if (typeof reply.kind !== 'string' || !['ask', 'note', 'interrupt', 'caps.changed', 'relay.offer', 'relay.data', 'relay.closed'].includes(reply.kind)
+      if (typeof reply.kind !== 'string' || !['ask', 'note', 'interrupt', 'caps.changed', 'relay.offer', 'relay.data', 'relay.closed', LLM_CHUNK_KIND].includes(reply.kind)
         || Object.hasOwn(reply, 'op')) throw new HandshakeError('invalid peer event envelope')
       this.eventHandler?.(reply)
       return

@@ -1,9 +1,9 @@
 {
   "name": "dsh-remote",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "description": "Authenticated multi-host DSH links, host-qualified plugin and workspace references, and remote filesystem access.",
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.2-rc.1 <0.5.0-0"
   },
   "scripts": {
     "build": "node tools/build.mjs",
@@ -92,26 +92,26 @@
     "@deepseek-ai/cordis": "^4.0.1",
     "@deepseek-ai/cosmokit": "^1.8.5",
     "@deepseek-ai/schemastery": "^3.18.1",
-    "@deepseek-ai/dsh-agent": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-agent-preset-registry": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-fs": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-fs-local": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-fs-sandbox": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-fs-patch": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-agent": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-agent-preset-registry": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-fs": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-fs-local": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-fs-sandbox": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-fs-patch": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
     "chokidar": "5.0.0",
     "koffi": "3.1.1",
-    "@deepseek-ai/dsh-file-reference": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-file-reference-local": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-llm": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-sandbox": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-session": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-storage-domain": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-file-reference": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-file-reference-local": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-session": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-storage-domain": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
     "zod": "^4.4.3",
-    "@deepseek-ai/dsh-settings": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-tools": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-user-questions": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-util-values": "^0.2.2-rc.1"
+    "@deepseek-ai/dsh-settings": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-user-questions": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-util-values": "^0.2.2-rc.1 || 0.3.0-rc.5 || ^0.4.0-rc.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

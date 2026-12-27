@@ -57,6 +57,8 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 
 import { HandshakeError, MAGIC, fingerprint, publicFromRaw, rawPublic, publicToPem, serverHandshake } from './protocol.ts'
 import { KEY_SELECTOR_ACK, KEY_SELECTOR_DENIED, KEY_SELECTOR_MAGIC, readHandshakeField } from './link.ts'
+import { buildRemoteStreamOptions, toWireChunk } from './llm-wire.ts'
+import { subagentProviderNames } from './subagent-providers.ts'
 import { listReferenceCatalog } from './reference-catalog.ts'
 import { NetworkGuard, allowedOperations, expirationTime, networkLimits, validateRequestEnvelope, withAuthorization } from './network-guard.ts'
 import type { AdmissionLease } from './network-guard.ts'
@@ -96,7 +98,7 @@ export const name = 'dsh-remote-server'
 export const DSH_REMOTE_SERVER_SETTINGS_NAMESPACE = 'dsh-remote-server' as SettingsNamespace
 
 /** Advertised to the peer so it can refuse an incompatible build. */
-export const SERVER_VERSION = '0.5.3'
+export const SERVER_VERSION = '0.6.0'
 
 /**
  * Bumped on every source change.
@@ -105,7 +107,7 @@ export const SERVER_VERSION = '0.5.3'
  * file the runtime may still be serving the previous build. Shipping the tag
  * in `sysinfo` turns "did my edit take effect?" into one tool call.
  */
-export const BUILD = 'r27'
+export const BUILD = 'r29'
 
 /**
  * Ops never written to the trajectory journal.
@@ -116,7 +118,9 @@ export const BUILD = 'r27'
  * thousands of `fs.put.chunk` calls, and each `fs.get` is a read. Their
  * `begin`/`commit`/`abort` siblings are still journalled —one line per file.
  */
-const NOT_JOURNALED_OPS = new Set(['journal.read', 'fs.put.chunk', 'fs.get', 'caps.list', 'references.list', 'relay.write', 'relay.status'])
+const NOT_JOURNALED_OPS = new Set(['journal.read', 'fs.put.chunk', 'fs.get', 'caps.list', 'references.list', 'relay.write', 'relay.status',
+  // The model picker polls these per provider/model; one read per poll would drown the record.
+  'llm.providers', 'llm.models', 'llm.resolve'])
 
 /**
  * Tool names a controller may never run directly, unless its own `deniedTools`
@@ -603,6 +607,8 @@ export function apply(ctx: Context, config: Config): void {
     return current
   }
   const principalResources = new Map<string, PrincipalResources>()
+  /** Running bridged model calls, keyed by the controller's stream id. */
+  const llmStreams = new Map<string, AbortController>()
   const resources = (): PrincipalResources => {
     const principal = connection().principal
     let owned = principalResources.get(principal)
@@ -1726,7 +1732,13 @@ export function apply(ctx: Context, config: Config): void {
           ...(reason === undefined ? {} : { reason }),
         }
       }).sort((left, right) => left.name.localeCompare(right.name))
-      const roster = await presets.list()
+      // The roster is supporting detail, not the point of the call: a build
+      // whose `agentPresets` faces the model without `list()`/`compositionInventory()`
+      // (0.2.2-rc.5 does) must still answer with its tools instead of failing
+      // the whole catalog. Degrade each section on its own.
+      const roster = typeof presets.list === 'function'
+        ? await presets.list()
+        : []
       const presetsRows = roster.map(preset => ({
         id: preset.id,
         ...(preset.name === undefined ? {} : { name: preset.name }),
@@ -1734,7 +1746,10 @@ export function apply(ctx: Context, config: Config): void {
         isDefault: preset.id === presets.defaultId,
         ...(preset.broken === undefined ? {} : { broken: preset.broken }),
       }))
-      const plugins = (await presets.compositionInventory()).map(row => ({
+      const inventory = typeof presets.compositionInventory === 'function'
+        ? await presets.compositionInventory()
+        : []
+      const plugins = inventory.map(row => ({
         presetId: row.id,
         ...(row.name === undefined ? {} : { name: row.name }),
         isDefault: row.isDefault,
@@ -1758,7 +1773,9 @@ export function apply(ctx: Context, config: Config): void {
           ...(typeof cwd === 'string' && cwd !== '' ? { cwd } : {}),
         }
       })
-      const subagentProviders = (ctx.get('subagents')?.list() ?? []).map(name => String(name))
+      // DSH 0.2.3-alpha.2 removed `subagents.list()`; the helper reads the
+      // registry it now exposes instead, and never throws on either shape.
+      const subagentProviders = subagentProviderNames(ctx.get('subagents'))
       return {
         available: true,
         build: BUILD,
@@ -1781,6 +1798,27 @@ export function apply(ctx: Context, config: Config): void {
     } catch {
       return [{ type: 'text', text: String(value) }]
     }
+  }
+
+  /** The local llm kernel, or a clean refusal when this DSH provides none. */
+  const requireLlm = (): {
+    listProviders(): Array<{ id?: unknown, name?: unknown }>
+    listModels(provider: string): Promise<Array<Record<string, unknown>>>
+    resolveModelInfo(provider: string, model: string): Promise<Record<string, unknown>>
+    stream(options: Record<string, unknown>): AsyncIterable<Record<string, unknown>>
+  } => {
+    const llm = ctx.get('llm') as
+      | {
+        listProviders(): Array<{ id?: unknown, name?: unknown }>
+        listModels(provider: string): Promise<Array<Record<string, unknown>>>
+        resolveModelInfo(provider: string, model: string): Promise<Record<string, unknown>>
+        stream(options: Record<string, unknown>): AsyncIterable<Record<string, unknown>>
+      }
+      | undefined
+    if (llm === undefined || typeof llm.stream !== 'function') {
+      throw new Error('llm bridge is unavailable: this DSH provides no llm service')
+    }
+    return llm
   }
 
   /**
@@ -2130,7 +2168,11 @@ export function apply(ctx: Context, config: Config): void {
     'preset.list': async () => {
       const presets = ctx.get('agentPresets')
       if (presets === undefined) return { available: false, presets: [] }
-      const list = await presets.list()
+      // 0.2.2-rc.5 exposes `resolve`/`retain` but no roster read; answer empty
+      // rather than failing the whole call for a caller that only lists.
+      const list = typeof presets.list === 'function'
+        ? await presets.list() as Array<{ id: string, name?: string, broken?: string }>
+        : []
       return {
         available: true,
         defaultId: presets.defaultId,
@@ -2471,6 +2513,127 @@ export function apply(ctx: Context, config: Config): void {
         records: extracted.records,
       }
     },
+
+    // ----------------------------------------------------------- LLM bridge
+    //
+    // The controller presents this machine's model routes as its own. Reads are
+    // cheap and polled by the picker; `llm.stream` executes here, so the peer's
+    // provider keys and network path never leave this machine.
+
+    /** This machine's configured provider routes. */
+    'llm.providers': async () => {
+      const llm = requireLlm()
+      const providers = llm.listProviders().map(provider => ({
+        id: String(provider.id ?? ''),
+        name: String(provider.name ?? ''),
+      })).filter(provider => provider.id !== '' && provider.name !== '')
+      return { providers }
+    },
+
+    /** The models one configured provider advertises. */
+    'llm.models': async args => {
+      const llm = requireLlm()
+      const provider = String(args.provider ?? '').trim()
+      if (provider === '' || provider.length > 128) throw new Error('llm.models: provider is required')
+      const models = await llm.listModels(provider)
+      return {
+        models: models.map(model => ({
+          id: String(model.id ?? ''),
+          name: String(model.name ?? ''),
+          ...(typeof model.description !== 'string' || model.description === '' ? {} : { description: model.description }),
+          ...(Array.isArray(model.inputModalities)
+            ? { inputModalities: model.inputModalities.map(modality => String(modality)) }
+            : {}),
+        })).filter(model => model.id !== '' && model.name !== ''),
+      }
+    },
+
+    /** Exact metadata for one model (context window, reasoning efforts). */
+    'llm.resolve': async args => {
+      const llm = requireLlm()
+      const provider = String(args.provider ?? '').trim()
+      const model = String(args.model ?? '').trim()
+      if (provider === '' || provider.length > 128) throw new Error('llm.resolve: provider is required')
+      if (model === '' || model.length > 512) throw new Error('llm.resolve: model is required')
+      const info = await llm.resolveModelInfo(provider, model)
+      const contextWindow = typeof info.context?.contextWindow === 'number' ? info.context.contextWindow : undefined
+      const reasoning = Array.isArray(info.reasoning?.efforts)
+        ? {
+          efforts: info.reasoning.efforts.map(effort => ({
+            id: String(effort.id ?? ''),
+            name: String(effort.name ?? ''),
+            ...(typeof effort.description !== 'string' || effort.description === '' ? {} : { description: effort.description }),
+          })),
+          ...(typeof info.reasoning.defaultEffort !== 'string' || info.reasoning.defaultEffort === ''
+            ? {} : { defaultEffort: info.reasoning.defaultEffort }),
+        }
+        : undefined
+      return {
+        model: {
+          id: String(info.id ?? model),
+          name: String(info.name ?? model),
+          ...(typeof info.description !== 'string' || info.description === '' ? {} : { description: info.description }),
+          ...(Array.isArray(info.inputModalities)
+            ? { inputModalities: info.inputModalities.map(modality => String(modality)) }
+            : {}),
+          ...(contextWindow === undefined || !(contextWindow > 0) ? {} : { contextWindow }),
+          ...(typeof info.defaultMaxTokens !== 'number' || !(info.defaultMaxTokens > 0) ? {} : { defaultMaxTokens: info.defaultMaxTokens }),
+          ...(reasoning === undefined ? {} : { reasoning }),
+        },
+      }
+    },
+
+    /**
+     * Run one model call with THIS machine's llm kernel and stream the chunks
+     * back as `llm.chunk` event frames; the request reply closes the exchange.
+     *
+     * The stream's signal is this connection's lifetime plus an explicit
+     * `llm.cancel`: either aborts the provider call here, so a controller that
+     * walks away never leaves a model running behind it.
+     */
+    'llm.stream': async args => {
+      const llm = requireLlm()
+      const controller = connection()
+      const streamId = String(args.streamId ?? '')
+      if (!/^[0-9a-fA-F-]{8,128}$/u.test(streamId)) throw new Error('llm.stream: invalid streamId')
+      if (llmStreams.has(streamId)) throw new Error(`llm.stream: streamId ${JSON.stringify(streamId)} is already running`)
+      const stop = new AbortController()
+      llmStreams.set(streamId, stop)
+      const onConnectionClosed = (): void => { stop.abort(new Error('controller connection closed')) }
+      controller.signal.addEventListener('abort', onConnectionClosed, { once: true })
+      const startedAt = Date.now()
+      try {
+        if (controller.signal.aborted) throw controller.signal.reason instanceof Error
+          ? controller.signal.reason : new Error('controller connection closed')
+        const options = buildRemoteStreamOptions(args, stop.signal)
+        const stream = llm.stream(options)
+        let seq = 0
+        let finish: Record<string, unknown> | undefined
+        for await (const chunk of stream) {
+          const wire = toWireChunk(chunk)
+          if (wire.type === 'finish') finish = wire
+          await controller.session.send({ kind: 'llm.chunk', streamId, seq, chunk: wire })
+          seq += 1
+        }
+        return {
+          aborted: stop.signal.aborted,
+          durationMs: Date.now() - startedAt,
+          ...(finish === undefined ? {} : { finish }),
+        }
+      } finally {
+        controller.signal.removeEventListener('abort', onConnectionClosed)
+        llmStreams.delete(streamId)
+      }
+    },
+
+    /** Stop a running bridged model call; a no-op for one that already ended. */
+    'llm.cancel': async args => {
+      const streamId = String(args.streamId ?? '')
+      if (!/^[0-9a-fA-F-]{8,128}$/u.test(streamId)) throw new Error('llm.cancel: invalid streamId')
+      const stop = llmStreams.get(streamId)
+      if (stop !== undefined) stop.abort(new Error('controller cancelled the model call'))
+      return { cancelled: stop !== undefined }
+    },
   }
 
   /** Handle one authenticated connection. */
@@ -2664,7 +2827,7 @@ export function apply(ctx: Context, config: Config): void {
         }
         lastId = envelope.id
         const controls = envelope.op === 'exec.cancel' || envelope.op === 'caps.cancel' || envelope.op === 'agent.interrupt'
-          || envelope.op === 'relay.accept' || envelope.op === 'relay.close'
+          || envelope.op === 'relay.accept' || envelope.op === 'relay.close' || envelope.op === 'llm.cancel'
         const active = principalInFlight.get(authenticated.principal) ?? 0
         if (!controls && active >= networkLimits(read()).maxInFlightPerPrincipal) {
           await session.send({ id: envelope.id, ok: false, error: 'principal request concurrency limit exceeded' })
@@ -2830,6 +2993,8 @@ export function apply(ctx: Context, config: Config): void {
     ctx.effect(() => () => {
       if (capsPushTimer !== undefined) clearTimeout(capsPushTimer)
       for (const controller of controllers.keys()) controller.close()
+      for (const stop of llmStreams.values()) stop.abort(new Error('server disposed'))
+      llmStreams.clear()
       for (const owned of principalResources.values()) {
         owned.execs.cancelAll()
         for (const call of owned.activeToolCalls.values()) call.abort(new Error('server disposed'))

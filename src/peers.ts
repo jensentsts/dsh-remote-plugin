@@ -60,6 +60,8 @@ export function validatePeerNames(names: Iterable<string>): void {
 
 /** How a peer may be used. */
 export interface PeerProfile extends EndpointConfig {
+  /** Opt a session-only endpoint out of provider discovery and inference. */
+  llmBridge?: boolean
   /**
    * Ceiling on what this peer may be asked to do, `1 < 2 < 3`.
    * Defaults to {@link DEFAULT_PERMISSION} so a new declaration is read-only.
@@ -74,6 +76,7 @@ export interface PeerProfile extends EndpointConfig {
 
 /** Schema for one peer declaration. */
 export const PeerProfileSchema = z.object({
+  llmBridge: z.boolean().default(true),
   host: z.string().default(''),
   port: z.number().default(0),
   relayTarget: z.string().default(''),

@@ -1,6 +1,6 @@
 # dsh-remote
 
-> 插件集导航与市场索引：https://github.com/jensentsts/dsh-independent-plugins
+[插件导航与市场索引](https://github.com/jensentsts/dsh-independent-plugins)
 
 
 > 本仓库版本依赖 DSH 与包清单中声明的 peer dependencies；请以 `package.json` 为准。
@@ -15,7 +15,9 @@ https://github.com/jensentsts/dsh-remote-plugin/archive/refs/heads/main.tar.gz
 
 该地址由 GitHub 提供，安装包已包含构建产物；DSH 自带的运行时提供插件所需的宿主接口。安装后在插件设置中配置主机、密钥和权限；受控端需要启用 Remote server。
 
-0.5.3 使用 DSH 运行时提供的依赖，GitHub 安装时无需再下载另一套 DSH 组件或编译原生模块。客户端与服务端的通信协议保持原样。
+0.6.0 支持 DSH 0.4.0-rc.1。内含主机连接、接收授权和中继网络三个设置页。
+
+可单独安装。安装 [DSH 工作台](https://github.com/jensentsts/dsh-workbench) 后，在「设置 → 插件设置 → 远程设备」集中管理。原有主机、授权和密钥仍由 DSH 管理。服务端和中继在新安装时默认关闭。
 
 > DSH 插件，用于无缝衔接本地和远程主机的 dsh 工作。  
 > DSH plugin for using dsh on a remote host like what dsh does on the local host, seamlessly.

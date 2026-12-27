@@ -126,6 +126,7 @@ export function summarizeOp(
   const bits: string[] = []
   if (op === 'exec') bits.push(String(args.cmd ?? '').split('\n')[0]?.slice(0, 120) ?? '')
   else if (op === 'caps.call') bits.push(String(args.name ?? '').slice(0, 120))
+  else if (op === 'llm.stream') bits.push(`${String(args.provider ?? '')}/${String(args.model ?? '')}`.slice(0, 200))
   else if (typeof args.path === 'string') bits.push(clip(args.path, 200))
   else if (typeof args.sessionId === 'string') bits.push(String(args.sessionId))
   else if (typeof args.execId === 'string') bits.push(String(args.execId))

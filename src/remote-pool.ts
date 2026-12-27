@@ -619,11 +619,7 @@ export function createPoolTools(deps: PoolDeps): Array<ToolDefinition> {
     defineTool({
       name: REMOTE_WORKERS_TOOL,
       description:
-        '列出部署声明的所有远端 peer（worker 池）：`{ name, host, port, connected, maxPermission, sessionForThisChat }`。\n'
-        + '`sessionForThisChat` 是本 chat（调用方会话）在每个 peer 上固定复用的远端会话 id —— '
-        + '一个本机 chat 在每个 peer 上各有一段对话，不同 peer 的 id 不同。\n'
-        + '边界：远端 peer **不在 Agent Teams roster 里**，它不是本机 teammate；'
-        + 'worker 池的任务只会以**调用方（Lead/成员）名义**出现在看板上，owner 是调用方而不是远端。',
+        '列出已配置的设备、路由与本会话绑定。connected 表示已有连接，实时检测用 remote_ping(peer)。发消息用 remote_worker_prompt(peer,text)。',
       parameters: {},
       output: {
         schema: { type: 'json' },
@@ -635,6 +631,7 @@ export function createPoolTools(deps: PoolDeps): Array<ToolDefinition> {
               host: string
               port: number
               connected: boolean
+              relayTarget?: string
               maxPermission: number
               sessionForThisChat: string | null
             }>
@@ -645,14 +642,14 @@ export function createPoolTools(deps: PoolDeps): Array<ToolDefinition> {
           }
           const lines = [`远端 worker 池：${workers.length} 个 peer`]
           for (const worker of workers) {
-            const endpoint = worker.host === '' ? '(未配置 host)' : `${worker.host}:${worker.port}`
+            const endpoint = worker.relayTarget ? `经中心 → ${worker.relayTarget}` : worker.host === '' ? '(未配置 host)' : `${worker.host}:${worker.port}`
             lines.push(
               `- ${worker.name}  ${endpoint}  ${levelName(worker.maxPermission)}  `
-              + `${worker.connected ? '已连接' : '未连接'}  `
+              + `${worker.connected ? '已连接' : '待检测'}  `
               + `session=${worker.sessionForThisChat ?? '(无调用方 chat)'}`,
             )
           }
-          lines.push('远端 peer 不在 Team roster 里：看板任务只记在调用方名下。')
+          lines.push('实时检测用 remote_ping(peer)，联系设备用 remote_worker_prompt(peer,text)。')
           return renderText(lines.join('\n'))
         },
       },
@@ -680,6 +677,7 @@ export function createPoolTools(deps: PoolDeps): Array<ToolDefinition> {
             name,
             host: typeof profile.host === 'string' ? profile.host : '',
             port: typeof profile.port === 'number' && Number.isFinite(profile.port) ? profile.port : 0,
+            ...(profile.relayTarget ? { relayTarget: profile.relayTarget } : {}),
             connected,
             maxPermission: normalizePermission(profile.maxPermission),
             // 没有调用方 chat 时给 null：此时 id 在 peer 内共享，必须让调用方看得见。

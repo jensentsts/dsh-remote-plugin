@@ -60,6 +60,8 @@ import { createPoolTools } from './remote-pool.ts'
 import type { PoolDeps, PoolPeerProfile } from './remote-pool.ts'
 import { createTeamTaskHooks } from './remote-team.ts'
 import type { TeamFacade } from './remote-team.ts'
+import { installRemoteLlm, remoteProviderId } from './remote-llm.ts'
+import type { RemoteLlmInstall, RemoteLlmService } from './remote-llm.ts'
 import {
   createOpProbe,
   downloadToFile,
@@ -109,7 +111,7 @@ export const name = 'dsh-remote-client'
 export const DSH_REMOTE_CLIENT_SETTINGS_NAMESPACE = 'dsh-remote-client' as SettingsNamespace
 
 /** Advertised in `remote_ping` results. */
-export const CLIENT_VERSION = '0.5.3'
+export const CLIENT_VERSION = '0.6.0'
 
 /**
  * Bumped on every source change, and surfaced in `remote_ping`.
@@ -119,7 +121,7 @@ export const CLIENT_VERSION = '0.5.3'
  * on the wire turns "did my edit take effect?" into one tool call —the same
  * trick the server half uses.
  */
-export const BUILD = 'c20'
+export const BUILD = 'c24'
 
 /**
  * Plugin config. Every dial- and tool-time field is a `Volatile` reference, so
@@ -357,6 +359,13 @@ export interface Config {
    * unreachable even though the peer would run it.
    */
   capabilityDeny: Volatile<string[]>
+  /**
+   * Present each peer's configured models as a local provider route
+   * (`remote:<peer>`, default on). The catalog and every model call cross the
+   * bridge: the peer executes with its own provider keys and network path, and
+   * the chunks stream back.
+   */
+  llmBridge: Volatile<boolean>
 }
 
 /**
@@ -406,6 +415,7 @@ export const Config = z.object({
   capabilityRefreshSeconds: z.number().default(300).volatile(),
   capabilityTimeoutMs: z.number().default(600_000).volatile(),
   capabilityDeny: z.array(z.string()).default([]).volatile(),
+  llmBridge: z.boolean().default(true).volatile(),
 })
 
 /** Read the current plain value behind every reference of a parsed Config. */
@@ -2199,13 +2209,35 @@ export function apply(ctx: Context, config: Config): void {
   const tools = [
     defineTool({
       name: 'remote_ping',
-      description: 'Check the link to the peer harness: version, build tag, hostname, live sessions, and this side\'s key fingerprint.',
-      parameters: {},
+      description: 'Probe a paired device by exact name from remote_workers, including a phone behind a shared hub. Omit peer for the default host. No model call.',
+      parameters: {
+        peer: { type: 'string', description: '要检测的设备名。经中心转发时仍填写目标设备名。' },
+      },
       output: {
         schema: { type: 'json' },
         render: (_args, value) => renderText(JSON.stringify(value, null, 2)),
       },
-      async execute(_args: Record<string, never>, exec?: { agent?: { session?: { id?: unknown } } }): Promise<JsonValue> {
+      async execute(args: { peer?: string }, exec?: { agent?: { session?: { id?: unknown } } }): Promise<JsonValue> {
+        if (args.peer !== undefined) {
+          const requested = text(args.peer)
+          const peers = peersNow()
+          if (!requested || !Object.hasOwn(peers, requested)) {
+            throw new Error('Unknown peer. Choose a name from remote_workers.')
+          }
+          const profile = peers[requested]!
+          const target = poolLinkFor(requested)
+          const cold = !target.connected
+          const dialing = Date.now()
+          await target.ready()
+          const started = Date.now()
+          const info = await target.request('sysinfo', {}, 30_000, { retries: 0 })
+          return {
+            peer: requested, route: profile.relayTarget ? 'relay' : 'direct',
+            clientBuild: BUILD, connected: target.connected, elapsedMs: Date.now() - started,
+            ...(cold ? { connectMs: started - dialing } : {}),
+            hostname: String(info.hostname ?? ''), build: String(info.build ?? ''),
+          }
+        }
         const info = await link.request('sysinfo', {}, 30_000)
         const localSession = localSessionOf(exec)
         return {
@@ -3084,6 +3116,7 @@ export function apply(ctx: Context, config: Config): void {
     link.close()
     dropSubagentIfDisabled()
     ensureSubagent()
+    refreshLlmBridge()
     // Publish complete fresh declarations, not the previous load-time snapshot.
     // Close every named socket so an endpoint/key edit cannot reuse old trust.
     for (const pooled of pooledLinks.values()) pooled.dispose()
@@ -3214,6 +3247,69 @@ export function apply(ctx: Context, config: Config): void {
   }
   ensureSubagent()
 
+  // ---------------------------------------------------------------------------
+  // Remote LLM bridge: each peer becomes a `remote:<peer>` provider route whose
+  // catalog and model calls the peer serves. Registered through one install/drop
+  // pair so the switch is a SETTING, and refreshed on volatile updates so a peer
+  // rename or removal follows without a restart.
+  // ---------------------------------------------------------------------------
+  let llmInstall: RemoteLlmInstall | undefined
+  let llmBridgePending = false
+  const ensureLlmBridge = (): void => {
+    if (read().llmBridge !== true || llmInstall !== undefined || llmBridgePending) return
+    llmBridgePending = true
+    try {
+      ctx.inject(['llm'], (llmCtx: Context) => {
+        void (async () => {
+          try {
+            const llm = (llmCtx as Context & { llm?: RemoteLlmService }).llm
+              ?? llmCtx.get('llm') as unknown as RemoteLlmService | undefined
+            if (llm === undefined || typeof llm.registerAdapter !== 'function') {
+              throw new Error('this DSH provides no llm service')
+            }
+            llmInstall = installRemoteLlm(llm, {
+              peers: () => Object.entries(peersNow())
+                .filter(([, profile]) => profile.llmBridge !== false)
+                .map(([name]) => name),
+              linkFor: peerName => poolLinkFor(peerName),
+              log: message => ctx.logger.debug(`dsh-remote-client: ${message}`),
+            })
+            log(`dsh-remote-client: registered remote LLM providers for ${Object.keys(peersNow()).map(name => remoteProviderId(name)).join(', ') || 'no peers yet'}`)
+          } catch (error) {
+            ctx.logger.warn(
+              'dsh-remote-client: remote LLM bridge NOT registered '
+              + `(${error instanceof Error ? error.message : String(error)}); `
+              + 'no `remote:<peer>` providers will appear in the model picker',
+            )
+          } finally {
+            llmBridgePending = false
+          }
+        })()
+      })
+    } catch (error) {
+      llmBridgePending = false
+      ctx.logger.warn(`dsh-remote-client: could not register the remote LLM bridge (${String(error)})`)
+    }
+  }
+  /** Follow the switch off, or re-read the peer list after an edit. */
+  const refreshLlmBridge = (): void => {
+    if (read().llmBridge !== true) {
+      try {
+        llmInstall?.dispose()
+      } catch (error) {
+        ctx.logger.warn(`dsh-remote-client: could not drop the remote LLM bridge (${String(error)})`)
+      }
+      llmInstall = undefined
+      return
+    }
+    if (llmInstall !== undefined) {
+      llmInstall.refresh()
+      return
+    }
+    ensureLlmBridge()
+  }
+  ensureLlmBridge()
+
   // Refresh the external-usage snapshot once at boot. The snapshot a previous
   // process wrote is still the truth about past remote spend, but cost-meter
   // marks anything older than 24 hours as stale; re-stamping it keeps the
@@ -3252,9 +3348,8 @@ export function apply(ctx: Context, config: Config): void {
     attachCapabilityMirrors()
   })
 
-  // Tell every local chat what this link is for, and —the load-bearing part —  // which remote conversation it owns. The text is a function, so the id is
-  // derived from the session being assembled: the guidance and the code cannot
-  // disagree, and the model is told the rule instead of having to discover it.
+  // Keep the shared guidance independent of local/remote session IDs. The
+  // tools derive the correct remote session when session_id is omitted.
   if (read().promptGuidance !== false) {
     ctx.inject(['systemPrompt'], (promptCtx: Context) => {
       promptCtx.systemPrompt.section({
@@ -3262,66 +3357,31 @@ export function apply(ctx: Context, config: Config): void {
         // A free slot just before the first-party tool guidance (900 is taken by
         // file references, 1000 by the bash tool).
         order: 960,
-        text: (context) => {
+        text: () => {
           const current = read()
-          const peers = peersNow()
-          // A deployment may declare only `peers` (no legacy host/port); the
-          // guidance is about the link, so any declaration is enough.
-          if (Object.keys(peers).length === 0) return ''
-          const prefix = sessionPrefixNow()
-          const session = (context as { agent?: { session?: { id?: unknown } } }).agent?.session?.id
-          const own = typeof session === 'string' && session !== ''
-            ? anchorSessionId(prefix, session)
-            : undefined
-          const endpoint = text(current.host) === undefined || (current.port ?? 0) <= 0
-            ? `已声明 ${Object.keys(peers).length} 个 peer`
-            : `对端 ${text(current.host)}:${current.port}`
+          const peerCount = Object.keys(peersNow()).length
+          if (peerCount === 0) return ''
           return [
-            '## 远端 harness（dsh-remote 插件）',
-            `本机可以驱动另一台机器上的 DSH 实例（${endpoint}）。`
-            + '把每段远端对话当作**你自己的一个 subagent / task**：你派活、它交付，'
-            + '结论与产物摘要必须带回本机上下文，不要把它当成本机编排的执行器。',
-            '**一个 chat 只对应一个远端对话（严格要求）。**'
-            + (own === undefined
-              ? '本 chat 的远端会话按本机会话推导，省略 session_id 时会自动续接它。'
-              : `本 chat 的远端会话固定是 \`${own}\`，省略 session_id 即续接它。`),
-            '不要为了「隔离」或「换个话题」而传 session_id / new_session —— '
-            + '那只会让对端多开一段对话。只有用户明确要求另起一段时，才用 new_session=true。',
-            '**本机优先**：能在本机上下文里完成的事就在本机做；'
-            + '只有确实必须跑在对端机器上的动作（对端的文件、对端的环境、对端已有的会话）才用 remote_* 工具。'
-            + '非必要不新开对话，也不要为琐碎步骤反复往返。',
-            ...(read().remoteCapabilities !== false
-              ? ['**远端能力直连**：对端独有工具已注册进本 agent 的作用域（本机同名工具优先，无前缀）；'
-                + '`remote_capabilities` 列对端能力（工具/插件/preset/provider），'
-                + '`remote_tool_call(name, arguments)` 按名调用（本机遮挡时用它）。这些调用直接执行对端工具本体，'
-                + '不新建/续接远端对话、不消耗远端模型轮次；需要会话的工具（subagent 等）会报错而不是替你开会话。']
+            '## 远端 DSH',
+            '**本机优先**：远端文件、环境或已有会话使用 remote_*；远端任务的结论和产物摘要带回本机。',
+            '**一个 chat 只对应一个远端对话**：省略 session_id 时按本机会话推导并续接；仅用户明确要求另起时使用 new_session=true。',
+            ...(current.remoteCapabilities !== false
+              ? ['远端独有工具会直接注册，本机同名工具优先。`remote_capabilities` 查询能力，`remote_tool_call` 按名直调；直调不创建远端对话。']
               : []),
-            ...(read().subagentProvider !== false
-              ? ['整块子任务用 `subagent_remote(description, prompt)` 委派——它会作为 subagent 出现在本对话里；'
-                + '零散的一轮发言或追问用 `remote_agent_prompt`。两者打的是同一段远端对话。']
+            ...(current.subagentProvider !== false
+              ? ['整块任务用 `subagent_remote` 委派；单轮或追问用 `remote_agent_prompt`。两者续接同一远端对话。']
               : []),
-            ...(read().backgroundRuns !== false
-              ? ['**长任务 / 不想阻塞本轮**用 `remote_run_start`：它立即返回 runId，后台继续跑；'
-                + '之后用 `remote_run_status(run_id, wait_ms?)` 取交付（结果不会自动出现），'
-                + '`remote_send_message(run_id=...)` 追加指示，`remote_run_cancel(run_id=...)` 打断。'
-                + '要**交付进本对话**、值得等待的整块任务仍用 `subagent_remote`，不要两者混用同一个任务。']
+            ...(current.backgroundRuns !== false
+              ? ['后台任务用 `remote_run_start`，以 `remote_run_status` 取结果，`remote_send_message` 补充指示，`remote_run_cancel` 停止。']
               : []),
-            ...(Object.keys(peers).length > 1
-              ? ['**多个远端 worker**：`remote_workers` 列出已声明的 peer；'
-                + '`remote_worker_prompt(peer, text)` 指定一台；'
-                + '`remote_pool_dispatch(prompt, peers?)` 把同一任务并行派给多台并聚合结果（单台失败不影响其他台）。']
+            ...(peerCount > 1
+              ? ['多机用 `remote_workers` 查看，`remote_worker_prompt` 指定，或用 `remote_pool_dispatch` 并行。']
               : []),
             ...(teamService() === undefined
               ? []
-              : ['在 **Agent Teams** 会话里，`remote_team_dispatch(description, prompt, peer?)` 会把这次远端工作登记到共享任务板'
-                + '（建任务→认领→完成后写回摘要），返回的 taskId 可用 `team_task_get` 查；'
-                + '远端 peer 本身不在 roster 里，看板上的 owner 是调用方。'
-                + '只是并行刷多台、不要求看板时用 `remote_pool_dispatch`。']),
-            '**打断高于一切**：用户在本机中断时，插件会同时中断对端那一轮；'
-            + '若远端返回里出现 interrupted / 被打断的标记，立刻停下，不要重试、不要自动继续，'
-            + '把当前状态和选择权交回用户。',
-            '需要知道"对端到底做了什么"时用 `remote_journal` 读它的执行轨迹——'
-            + '不消耗模型调用，且默认只返回**上次读过之后的新条目**，所以可以放心地反复查。',
+              : ['Agent Teams 可用 `remote_team_dispatch` 将远端任务记入共享任务板。']),
+            '**打断高于一切**：远端返回 interrupted 时停下并报告，不自动重试。',
+            '`remote_journal` 增量读取远端执行记录，无需远端模型调用。',
           ].join('\n')
         },
       })

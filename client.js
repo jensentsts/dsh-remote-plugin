@@ -48,7 +48,8 @@ window.__ModuleLoader__.load({
       secretUnset: '未设置',
       clear: '清除',
       unset: '未配置',
-      clientNote: '配置只在保存后生效。改地址或密钥会断开旧连接，后续调用使用新配置；本页不探测或连接新主机。私钥留空即保持原值。',
+      connectionHelp: '双向授权、中继与密钥说明',
+      clientNote: '保存后生效。改地址或密钥会断开旧连接，私钥留空保留原值。',
       serverNote: '监听地址或端口保存后重新绑定。仅授权已核验的公钥；实际权限取全局上限与每台主机上限中较低者。',
       outbound: '连接到其他主机',
       inbound: '允许连接本机的主机',
@@ -122,6 +123,7 @@ window.__ModuleLoader__.load({
       secretUnset: 'not set',
       clear: 'Clear',
       unset: 'not set',
+      connectionHelp: 'Trust, relay and key details',
       clientNote: 'Changes apply only after Save. Changing an endpoint or key drops the old connection; later calls use the new configuration. This page never probes or connects to a new host. Leave a private key blank to keep it.',
       serverNote: 'Saving a bind address or port rebinds the listener. Authorize only verified public keys; the effective permission is the lower of the global and per-host ceilings.',
       outbound: 'Connect to other hosts',
@@ -907,12 +909,14 @@ window.__ModuleLoader__.load({
         const invalid = missingDefault || draft.some(op => op.invalid)
         return h('div', { className: 'fsf-root', 'aria-busy': busy ? 'true' : undefined },
           h('p', { className: 'fsf-note' }, t(note)),
-          !mesh ? h('p', { className: 'fsf-note' }, t('bidirectional')) : null,
-          h('p', { className: 'fsf-note' }, t('legacyHandshakeWarning')),
-          h('p', { className: 'fsf-note' }, t('meshTopology')),
-          mesh ? h('p', { className: 'fsf-note' }, t('meshTrust')) : null,
-          mesh ? h('p', { className: 'fsf-note' }, t('meshKeys')) : null,
-          mesh ? h('p', { className: 'fsf-note' }, t('relayPolicy')) : null,
+          h('details', { className: 'fsf-details', style: { margin: '5px 0 14px', border: 0, padding: 0 } },
+            h('summary', null, t('connectionHelp')),
+            !mesh ? h('p', { className: 'fsf-note' }, t('bidirectional')) : null,
+            h('p', { className: 'fsf-note' }, t('legacyHandshakeWarning')),
+            h('p', { className: 'fsf-note' }, t('meshTopology')),
+            mesh ? h('p', { className: 'fsf-note' }, t('meshTrust')) : null,
+            mesh ? h('p', { className: 'fsf-note' }, t('meshKeys')) : null,
+            mesh ? h('p', { className: 'fsf-note' }, t('relayPolicy')) : null),
           server ? h('section', { className: 'fsf-section' },
             h('h3', { className: 'fsf-heading' }, t('gListen')), rows([field('host'), field('port'), field('relayEnabled'), SERVER_PERMISSION]),
             details('listener-identity', 'listenerIdentity', rows([field('privateKey'), field('privateKeyFile'), field('autoGenerateKey')]))
@@ -982,6 +986,49 @@ window.__ModuleLoader__.load({
       },
     })
 
+    // Use the same DSH form controllers as the plugin manager. Subscribe only
+    // to visited pages, and keep each tab's unsaved edits while switching tabs.
+    const devicePages = [
+      ['client', '连接设备', 'Connect', ClientConfig],
+      ['server', '接收连接', 'Accept connections', ServerConfig],
+      ['mesh', '中继网络', 'Relay network', MeshConfig],
+    ]
+    function DeviceForm({ controller, Panel, face }) {
+      const subscribe = React.useCallback(notify => controller.subscribe(notify), [controller])
+      const state = React.useSyncExternalStore(subscribe, () => controller.getSnapshot())
+      const form = React.useMemo(() => ({
+        state, mutate: (ops, revision) => controller.mutate(ops, revision),
+      }), [controller, state])
+      return h(Panel, { ...face, view: 'page', form })
+    }
+    function Devices({ getController, lookup, locale }) {
+      const root = React.useRef(null)
+      const [active, setActive] = React.useState('')
+      const [visited, setVisited] = React.useState([])
+      const chinese = locale?.startsWith('zh') ?? true
+      function select(id) {
+        setActive(id)
+        setVisited(old => old.includes(id) ? old : [...old, id])
+      }
+      React.useLayoutEffect(() => {
+        const dialog = root.current?.closest('[data-shortcut-modal="settings"]')
+        const hint = dialog?.dataset.dshPluginTarget
+        const target = devicePages.find(([id]) => hint === 'dsh-remote.devices/' + id)
+        if (target) delete dialog.dataset.dshPluginTarget
+        select(target?.[0] ?? 'client')
+      }, [])
+      return h('section', { ref: root, style: { minWidth: 0, overflowWrap: 'anywhere' } },
+        h('h2', { style: { fontSize: 19, margin: '0 0 12px' } }, chinese ? '远程互联' : 'Remote devices'),
+        h('div', { className: 'fsf-row', role: 'group', 'aria-label': chinese ? '连接方式' : 'Connection mode' },
+          devicePages.map(([id, cn, en]) => h('button', {
+            key: id, type: 'button', 'aria-pressed': id === active, onClick: () => select(id),
+            className: 'fsf-btn', style: id === active ? { fontWeight: 600, borderColor: tokens.brand,
+              background: 'color-mix(in srgb, currentColor 9%, transparent)' } : {}
+          }, chinese ? cn : en))),
+        devicePages.map(([id,,,Panel]) => visited.includes(id) && h('div', { key: id, hidden: id !== active },
+          h(DeviceForm, { controller: getController(id), Panel, face: { lookup, locale } }))))
+    }
+
     return {
       inject: ['slots', 'locale'],
       /**
@@ -1009,6 +1056,13 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config', key: MESH_KEY, locale: NS, inject: injectFace,
         }, MeshConfig))
+        ctx.inject?.(['configForms'], inner => {
+          inner.slots.inject('settings.section', () => inner.slots.register({
+            name: 'settings.section', id: 'dsh-remote.devices', order: 55, locale: NS,
+            label: () => inner.locale.getSnapshot().active?.startsWith('zh') ? '远程互联' : 'Remote devices',
+            inject: () => ({ ...injectFace(), getController: id => inner.configForms.get('dsh-remote-' + id) }),
+          }, Devices))
+        })
       },
     }
   },

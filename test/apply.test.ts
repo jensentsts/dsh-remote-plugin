@@ -27,7 +27,6 @@ const home = mkdtempSync(join(tmpdir(), 'dshr-apply-'))
 process.env.DSH_HOME = home
 
 const plugin = await import('../src/client.ts')
-const { anchorSessionId } = await import('../src/reuse.ts')
 
 let failures = 0
 function check(label: string, ok: boolean, detail?: string): void {
@@ -125,19 +124,23 @@ console.log('\n== 1. defaults: tools, guidance, journal reader and the remote su
   check('the section is the controller guidance', h.sections[0]?.name === 'dsh-remote:controller', String(h.sections[0]?.name))
   check('the provider is registered and named remote', h.providers.length === 1 && h.providers[0]?.name === 'remote', JSON.stringify(h.providers.map(p => p.name)))
   check('the provider is a remote run (no parent context)', h.providers[0]?.inheritsParentContext === false)
+  const capabilities = h.providers[0]?.capabilities as Record<string, unknown> | undefined
   check('and advertises no start capabilities',
-    JSON.stringify(h.providers[0]?.capabilities) === JSON.stringify({ agentOptions: false, outputSchema: false, depthLimit: false, toolFilter: false, persona: false }),
-    JSON.stringify(h.providers[0]?.capabilities))
+    capabilities !== undefined && ['agentOptions', 'outputSchema', 'depthLimit'].every(key => capabilities[key] === false)
+      && Object.values(capabilities).every(value => value === false),
+    JSON.stringify(capabilities))
 }
 
-console.log('\n== 2. the guidance is computed per chat ==')
+console.log('\n== 2. shared guidance keeps the automatic per-chat routing ==')
 {
   const h = makeCtx()
   plugin.apply(h.ctx as never, config())
   const text = h.sections[0]?.text as (context: unknown) => string
-  const own = anchorSessionId('remote', 'session-chat-42')
   const rendered = text({ agent: { session: { id: 'session-chat-42' } } })
-  check('names this chat\'s remote conversation', rendered.includes(own), rendered.slice(0, 200))
+  check('the same guidance can be cached across chats', rendered === text({ agent: { session: { id: 'other-chat' } } }))
+  check('does not put the chat identifier in the prompt', !rendered.includes('session-chat-42'))
+  check('explains the automatic per-chat session', rendered.includes('按本机会话推导并续接'))
+  check('keeps the guidance compact', rendered.length < 900, String(rendered.length))
   check('states the one-chat-one-conversation rule', rendered.includes('一个 chat 只对应一个远端对话'))
   check('states local-first', rendered.includes('本机优先'))
   check('points at the delegation tool while it exists', rendered.includes('subagent_remote'))
